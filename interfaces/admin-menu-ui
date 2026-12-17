@@ -1,0 +1,1976 @@
+--[[
+	AdminMenu - admin command menu UI library (FULLY CLIENT SIDE)
+
+	Place as a ModuleScript (e.g. ReplicatedStorage.AdminMenu) and require it from a
+	LocalScript. No server script and no RemoteEvents: command callbacks run on the
+	client, so they only affect your own client. If you don't want every player to get
+	the menu, gate the LocalScript yourself (e.g. a UserId check).
+
+	LEFT PANEL
+	  [Commands] tab : list of commands (search box on top). Once a command is chosen
+	                   (e.g. "goto "), the list is REPLACED by the values for the current
+	                   argument (player list, enum options...). When every argument is
+	                   filled it shows "Ready to run".
+	  [Active] tab   : commands running in a loop, each with Pause/Resume and Stop.
+
+	RIGHT PANEL
+	  usage hint, command input (Enter = run, Tab = accept first suggestion), output log
+
+	STYLE button (title bar): theme preset (Dark, AMOLED, Midnight, Light, Mocha),
+	accent color, font, corner radius, transparency, UI scale. From code:
+	  AdminMenu.new({ Theme = { Preset = "AMOLED", Accent = Color3.fromRGB(155, 100, 255) } })
+	  menu:SetTheme({ CornerRadius = 4, Transparency = 0.1, Scale = 1.1 })
+
+	SAVING
+	  Style settings and the window position are saved automatically and restored next
+	  time. Standard Roblox LocalScripts have no disk access, so:
+	    - where writefile / readfile / isfile exist, it saves to a file (default "AdminMenu.json")
+	    - otherwise it keeps them for the current session only (survives re-running the script)
+	  Options: Save = false, SaveFile = "name.json", or Storage = { Load = fn -> string|nil,
+	  Save = fn(string), Description = "text" } to plug in your own client-side storage.
+
+	MOBILE
+	  Touch devices get a floating "Admin" button, bigger tap targets, no auto-popping
+	  keyboard when you tap list items, and the window auto-fits small screens.
+	  Options: ToggleButton = true/false (default: touch devices only),
+	  TogglePosition = UDim2.
+
+	ARGUMENT TYPES (built in): "player", "number", "string", "boolean", "enum"
+	  Add your own with menu:RegisterArgType(name, { Suggest = fn, Parse = fn, Hint = "text" })
+
+	LOOP COMMANDS
+	  menu:AddCommand({
+	      Name = "spin",
+	      Loop = { Interval = 0.03 },                    -- or Loop = true (1 second)
+	      Callback = function(args, menu, job) ... end,  -- runs every tick; return false to stop itself
+	      OnStop = function(args, menu, job) ... end,    -- runs when paused or stopped (cleanup)
+	  })
+]]
+
+local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+local HttpService = game:GetService("HttpService")
+
+local BASE_W, BASE_H = 680, 400
+
+----------------------------------------------------------------------
+-- Theme data
+----------------------------------------------------------------------
+
+local PRESETS = {
+	Dark = {
+		Background = Color3.fromRGB(25, 27, 33),
+		Panel = Color3.fromRGB(33, 36, 44),
+		Element = Color3.fromRGB(44, 48, 58),
+		ElementHover = Color3.fromRGB(60, 66, 82),
+		Text = Color3.fromRGB(235, 237, 242),
+		SubText = Color3.fromRGB(150, 156, 170),
+		Error = Color3.fromRGB(255, 100, 100),
+		Success = Color3.fromRGB(110, 220, 140),
+	},
+	AMOLED = {
+		Background = Color3.fromRGB(0, 0, 0),
+		Panel = Color3.fromRGB(10, 10, 12),
+		Element = Color3.fromRGB(24, 24, 27),
+		ElementHover = Color3.fromRGB(42, 42, 48),
+		Text = Color3.fromRGB(238, 238, 242),
+		SubText = Color3.fromRGB(128, 128, 138),
+		Error = Color3.fromRGB(255, 95, 95),
+		Success = Color3.fromRGB(105, 225, 145),
+	},
+	Midnight = {
+		Background = Color3.fromRGB(12, 14, 22),
+		Panel = Color3.fromRGB(19, 22, 34),
+		Element = Color3.fromRGB(28, 32, 48),
+		ElementHover = Color3.fromRGB(42, 48, 72),
+		Text = Color3.fromRGB(225, 230, 245),
+		SubText = Color3.fromRGB(120, 130, 160),
+		Error = Color3.fromRGB(255, 105, 105),
+		Success = Color3.fromRGB(110, 225, 150),
+	},
+	Light = {
+		Background = Color3.fromRGB(240, 241, 245),
+		Panel = Color3.fromRGB(228, 230, 236),
+		Element = Color3.fromRGB(210, 214, 224),
+		ElementHover = Color3.fromRGB(190, 196, 212),
+		Text = Color3.fromRGB(30, 32, 40),
+		SubText = Color3.fromRGB(95, 101, 116),
+		Error = Color3.fromRGB(205, 50, 50),
+		Success = Color3.fromRGB(30, 140, 70),
+	},
+	Mocha = {
+		Background = Color3.fromRGB(30, 26, 26),
+		Panel = Color3.fromRGB(40, 34, 34),
+		Element = Color3.fromRGB(54, 46, 46),
+		ElementHover = Color3.fromRGB(74, 62, 62),
+		Text = Color3.fromRGB(240, 230, 225),
+		SubText = Color3.fromRGB(165, 148, 142),
+		Error = Color3.fromRGB(255, 105, 100),
+		Success = Color3.fromRGB(125, 215, 140),
+	},
+}
+local PRESET_ORDER = { "Dark", "AMOLED", "Midnight", "Light", "Mocha" }
+
+local FONTS = {
+	Gotham = { Regular = Enum.Font.Gotham, Bold = Enum.Font.GothamBold },
+	["Source Sans"] = { Regular = Enum.Font.SourceSans, Bold = Enum.Font.SourceSansBold },
+	Ubuntu = { Regular = Enum.Font.Ubuntu, Bold = Enum.Font.Ubuntu },
+	Code = { Regular = Enum.Font.Code, Bold = Enum.Font.Code },
+	Arial = { Regular = Enum.Font.Arial, Bold = Enum.Font.ArialBold },
+}
+local FONT_ORDER = { "Gotham", "Source Sans", "Ubuntu", "Code", "Arial" }
+
+local ACCENTS = {
+	Color3.fromRGB(88, 130, 255),
+	Color3.fromRGB(155, 100, 255),
+	Color3.fromRGB(240, 100, 170),
+	Color3.fromRGB(240, 90, 90),
+	Color3.fromRGB(250, 150, 60),
+	Color3.fromRGB(230, 195, 60),
+	Color3.fromRGB(80, 200, 120),
+	Color3.fromRGB(60, 200, 200),
+}
+
+local DEFAULT_SETTINGS = {
+	Preset = "Dark",
+	Accent = ACCENTS[1],
+	Font = "Gotham",
+	CornerRadius = 10, -- 0 to 16
+	Transparency = 0, -- 0 to 0.6 (background panels)
+	Scale = 1, -- 0.7 to 1.5 (the window also auto-shrinks to fit the screen)
+}
+
+-- merges `src` (untrusted: saved file, user config) over `base`, keeping only valid values
+local function sanitizeSettings(src, base)
+	local out = {}
+	for key, value in pairs(base) do
+		out[key] = value
+	end
+	if type(src) ~= "table" then
+		return out
+	end
+
+	if PRESETS[src.Preset] then
+		out.Preset = src.Preset
+	end
+	if FONTS[src.Font] then
+		out.Font = src.Font
+	end
+	if type(src.CornerRadius) == "number" then
+		out.CornerRadius = math.clamp(math.floor(src.CornerRadius + 0.5), 0, 16)
+	end
+	if type(src.Transparency) == "number" then
+		out.Transparency = math.clamp(src.Transparency, 0, 0.6)
+	end
+	if type(src.Scale) == "number" then
+		out.Scale = math.clamp(src.Scale, 0.7, 1.5)
+	end
+
+	local a = src.Accent
+	if typeof(a) == "Color3" then
+		out.Accent = a
+	elseif type(a) == "table" and type(a[1]) == "number" and type(a[2]) == "number" and type(a[3]) == "number" then
+		out.Accent = Color3.fromRGB(math.clamp(a[1], 0, 255), math.clamp(a[2], 0, 255), math.clamp(a[3], 0, 255))
+	end
+	return out
+end
+
+local function buildTheme(settings)
+	local theme = {}
+	for key, value in pairs(PRESETS[settings.Preset] or PRESETS.Dark) do
+		theme[key] = value
+	end
+	local font = FONTS[settings.Font] or FONTS.Gotham
+	theme.Accent = settings.Accent
+	theme.OnAccent = Color3.new(1, 1, 1)
+	theme.Font = font.Regular
+	theme.FontBold = font.Bold
+	theme.Transparency = settings.Transparency
+	theme.CornerRadius = settings.CornerRadius
+	return theme
+end
+
+----------------------------------------------------------------------
+-- Client-side storage
+----------------------------------------------------------------------
+
+local function envGet(name)
+	local ok, value = pcall(function()
+		return getfenv()[name]
+	end)
+	if ok then
+		return value
+	end
+	return nil
+end
+
+local function defaultStorage(fileName)
+	local write, read, exists = envGet("writefile"), envGet("readfile"), envGet("isfile")
+	if type(write) == "function" and type(read) == "function" and type(exists) == "function" then
+		return {
+			Description = "file " .. fileName,
+			Load = function()
+				if exists(fileName) then
+					return read(fileName)
+				end
+				return nil
+			end,
+			Save = function(text)
+				write(fileName, text)
+			end,
+		}
+	end
+
+	-- no file access: keep it for this session (shared is a client-wide table)
+	return {
+		Description = "this session only (no file access here)",
+		Load = function()
+			local store = shared.__AdminMenuSave
+			return store and store[fileName]
+		end,
+		Save = function(text)
+			shared.__AdminMenuSave = shared.__AdminMenuSave or {}
+			shared.__AdminMenuSave[fileName] = text
+		end,
+	}
+end
+
+----------------------------------------------------------------------
+-- Helpers
+----------------------------------------------------------------------
+
+local function create(class, props, parent)
+	local inst = Instance.new(class)
+	for key, value in pairs(props) do
+		inst[key] = value
+	end
+	inst.Parent = parent
+	return inst
+end
+
+local function pad(inst, left, top, right, bottom)
+	create("UIPadding", {
+		PaddingLeft = UDim.new(0, left or 0),
+		PaddingTop = UDim.new(0, top or 0),
+		PaddingRight = UDim.new(0, right or left or 0),
+		PaddingBottom = UDim.new(0, bottom or top or 0),
+	}, inst)
+end
+
+local function escapeRich(text)
+	return (text:gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;"))
+end
+
+local function colorHex(c)
+	return string.format(
+		"#%02x%02x%02x",
+		math.floor(c.R * 255 + 0.5),
+		math.floor(c.G * 255 + 0.5),
+		math.floor(c.B * 255 + 0.5)
+	)
+end
+
+local function cycle(list, current, dir)
+	local i = table.find(list, current) or 1
+	return list[(i - 1 + dir) % #list + 1]
+end
+
+local function filterItems(items, partial)
+	partial = partial:lower()
+	if partial == "" then
+		return items
+	end
+	local prefix, contains = {}, {}
+	for _, item in ipairs(items) do
+		local v = item.Value:lower()
+		if v:sub(1, #partial) == partial then
+			table.insert(prefix, item)
+		elseif v:find(partial, 1, true) then
+			table.insert(contains, item)
+		end
+	end
+	for _, item in ipairs(contains) do
+		table.insert(prefix, item)
+	end
+	return prefix
+end
+
+local function tokenize(text)
+	local tokens = {}
+	for token in text:gmatch("%S+") do
+		table.insert(tokens, token)
+	end
+	if #tokens == 0 or text:match("%s$") then
+		table.insert(tokens, "") -- the (empty) word being typed
+	end
+	return tokens
+end
+
+local function getArgDef(cmd, index)
+	local def = cmd.Args[index]
+	if def then
+		return def
+	end
+	local last = cmd.Args[#cmd.Args]
+	if last and last.Rest then
+		return last
+	end
+	return nil
+end
+
+local function usageString(cmd, highlightIndex, theme)
+	local parts = { escapeRich(cmd.Name) }
+	for i, arg in ipairs(cmd.Args) do
+		local label = arg.Optional and ("[" .. arg.Name .. "]") or ("<" .. arg.Name .. ">")
+		label = escapeRich(label)
+		if i == highlightIndex then
+			label = string.format('<b><font color="%s">%s</font></b>', colorHex(theme.Accent), label)
+		end
+		table.insert(parts, label)
+	end
+	return table.concat(parts, " ")
+end
+
+-- me / all / others / name or display name prefix (comma separated allowed)
+local function resolvePlayers(text)
+	local found, seen = {}, {}
+	local function add(p)
+		if not seen[p] then
+			seen[p] = true
+			table.insert(found, p)
+		end
+	end
+
+	for piece in text:gmatch("[^,]+") do
+		local q = piece:lower()
+		if q == "me" then
+			add(Players.LocalPlayer)
+		elseif q == "all" then
+			for _, p in ipairs(Players:GetPlayers()) do
+				add(p)
+			end
+		elseif q == "others" then
+			for _, p in ipairs(Players:GetPlayers()) do
+				if p ~= Players.LocalPlayer then
+					add(p)
+				end
+			end
+		else
+			for _, p in ipairs(Players:GetPlayers()) do
+				if p.Name:lower():sub(1, #q) == q or p.DisplayName:lower():sub(1, #q) == q then
+					add(p)
+				end
+			end
+		end
+	end
+	return found
+end
+
+----------------------------------------------------------------------
+-- Library
+----------------------------------------------------------------------
+
+local AdminMenu = {}
+AdminMenu.__index = AdminMenu
+AdminMenu.Presets = PRESETS
+AdminMenu.ResolvePlayers = resolvePlayers
+
+--[[
+	AdminMenu.new({
+		Title = "Admin Menu",
+		ToggleKey = Enum.KeyCode.Semicolon,
+		Parent = PlayerGui,                 -- optional
+		Theme = { Preset = "AMOLED" },      -- optional starting style (saved style wins)
+		ToggleButton = nil,                 -- nil = touch devices only, true = always, false = never
+		TogglePosition = UDim2.new(0, 12, 0.5, 0),
+		Save = true, SaveFile = "AdminMenu.json", Storage = nil,
+	})
+]]
+function AdminMenu.new(config)
+	config = config or {}
+	local self = setmetatable({}, AdminMenu)
+
+	self._commands = {}
+	self._lookup = {} -- name/alias (lowercase) -> command
+	self._conns = {}
+	self._logCount = 0
+	self._suggestions = {}
+	self._argTypes = {}
+	self._jobs = {}
+	self._jobId = 0
+	self._styled = {} -- { inst, style } entries re-applied when the theme changes
+	self._corners = {}
+	self._listeners = {} -- functions called after a theme change
+	self._tab = "commands"
+	self._effScale = 1
+	self._touch = UserInputService.TouchEnabled
+	self._title = config.Title or "Admin Menu"
+	self._parent = config.Parent or Players.LocalPlayer:WaitForChild("PlayerGui")
+
+	if config.ToggleButton == nil then
+		self._showToggle = self._touch
+	else
+		self._showToggle = config.ToggleButton
+	end
+
+	-- saving
+	self._saveEnabled = config.Save ~= false
+	self._storage = config.Storage or defaultStorage(config.SaveFile or "AdminMenu.json")
+	local saved = self:_loadSaved()
+
+	-- defaults < config.Theme < saved settings
+	self.Settings = sanitizeSettings(config.Theme, DEFAULT_SETTINGS)
+	if saved then
+		self.Settings = sanitizeSettings(saved.settings, self.Settings)
+	end
+	self.Theme = buildTheme(self.Settings)
+
+	self:_registerBuiltinTypes()
+	self:_build(config)
+
+	if saved and type(saved.position) == "table" then
+		local x, y = saved.position.x, saved.position.y
+		if type(x) == "number" and type(y) == "number" then
+			self.Root.Position = UDim2.new(0.5, x, 0.5, y)
+		end
+	end
+	self:_applyTheme()
+
+	local toggleKey = config.ToggleKey or Enum.KeyCode.Semicolon
+	table.insert(
+		self._conns,
+		UserInputService.InputBegan:Connect(function(input, processed)
+			if input.KeyCode == Enum.KeyCode.Tab and self.Input:IsFocused() then
+				local first = self._suggestions[1]
+				if first then
+					self:_accept(first.Value)
+				end
+				return
+			end
+			if processed then
+				return
+			end
+			if input.KeyCode == toggleKey then
+				self:Toggle()
+			end
+		end)
+	)
+
+	table.insert(
+		self._conns,
+		Players.PlayerAdded:Connect(function()
+			self:_refresh()
+		end)
+	)
+	table.insert(
+		self._conns,
+		Players.PlayerRemoving:Connect(function()
+			task.defer(function()
+				self:_refresh()
+			end)
+		end)
+	)
+
+	-- keep the window on screen / fitted when the screen size changes (rotation, resize)
+	table.insert(
+		self._conns,
+		self.Gui:GetPropertyChangedSignal("AbsoluteSize"):Connect(function()
+			self:_updateScale()
+		end)
+	)
+	local camera = workspace.CurrentCamera
+	if camera then
+		table.insert(
+			self._conns,
+			camera:GetPropertyChangedSignal("ViewportSize"):Connect(function()
+				self:_updateScale()
+			end)
+		)
+	end
+
+	return self
+end
+
+----------------------------------------------------------------------
+-- Saving / loading (client side)
+----------------------------------------------------------------------
+
+function AdminMenu:_loadSaved()
+	if not self._saveEnabled then
+		return nil
+	end
+	local ok, raw = pcall(self._storage.Load)
+	if not ok or type(raw) ~= "string" or raw == "" then
+		return nil
+	end
+	local decoded, data = pcall(function()
+		return HttpService:JSONDecode(raw)
+	end)
+	if not decoded or type(data) ~= "table" then
+		return nil
+	end
+	return data
+end
+
+-- Writes style settings + window position. Called automatically after changes.
+function AdminMenu:Save()
+	if not self._saveEnabled then
+		return false
+	end
+	local s = self.Settings
+	local pos = self.Root.Position
+	local data = {
+		v = 1,
+		settings = {
+			Preset = s.Preset,
+			Font = s.Font,
+			CornerRadius = s.CornerRadius,
+			Transparency = s.Transparency,
+			Scale = s.Scale,
+			Accent = {
+				math.floor(s.Accent.R * 255 + 0.5),
+				math.floor(s.Accent.G * 255 + 0.5),
+				math.floor(s.Accent.B * 255 + 0.5),
+			},
+		},
+		position = { x = pos.X.Offset, y = pos.Y.Offset },
+	}
+	local encoded, text = pcall(function()
+		return HttpService:JSONEncode(data)
+	end)
+	if not encoded then
+		return false
+	end
+	return (pcall(self._storage.Save, text))
+end
+
+function AdminMenu:_queueSave()
+	if not self._saveEnabled or self._saveQueued then
+		return
+	end
+	self._saveQueued = true
+	task.delay(0.6, function()
+		self._saveQueued = false
+		if self.Gui and self.Gui.Parent then
+			self:Save()
+		end
+	end)
+end
+
+----------------------------------------------------------------------
+-- Theming
+----------------------------------------------------------------------
+
+local function make(self, register, class, props, parent, style, radius)
+	local inst = create(class, props, parent)
+	if style then
+		for prop, key in pairs(style) do
+			inst[prop] = self.Theme[key]
+		end
+		if register then
+			table.insert(self._styled, { inst = inst, style = style })
+		end
+	end
+	if radius then
+		local corner = create("UICorner", {
+			CornerRadius = UDim.new(0, math.floor(self.Theme.CornerRadius * radius + 0.5)),
+		}, inst)
+		if register then
+			table.insert(self._corners, { corner = corner, mult = radius })
+		end
+	end
+	return inst
+end
+
+-- persistent themed instance (restyled live when the theme changes)
+function AdminMenu:_new(class, props, parent, style, radius)
+	return make(self, true, class, props, parent, style, radius)
+end
+
+-- temporary themed instance (list rows that are rebuilt on every refresh)
+function AdminMenu:_tmp(class, props, parent, style, radius)
+	return make(self, false, class, props, parent, style, radius)
+end
+
+--[[
+	Change the look at runtime (saved automatically). Any of:
+	  Preset = "Dark" | "AMOLED" | "Midnight" | "Light" | "Mocha"
+	  Accent = Color3
+	  Font = "Gotham" | "Source Sans" | "Ubuntu" | "Code" | "Arial"
+	  CornerRadius = 0..16, Transparency = 0..0.6, Scale = 0.7..1.5
+]]
+function AdminMenu:SetTheme(changes)
+	self.Settings = sanitizeSettings(changes, self.Settings)
+	self.Theme = buildTheme(self.Settings)
+	self:_applyTheme()
+	self:_queueSave()
+end
+
+function AdminMenu:_applyTheme()
+	local aliveStyled = {}
+	for _, entry in ipairs(self._styled) do
+		if entry.inst.Parent ~= nil then
+			for prop, key in pairs(entry.style) do
+				entry.inst[prop] = self.Theme[key]
+			end
+			table.insert(aliveStyled, entry)
+		end
+	end
+	self._styled = aliveStyled
+
+	local aliveCorners = {}
+	for _, entry in ipairs(self._corners) do
+		if entry.corner.Parent ~= nil then
+			entry.corner.CornerRadius = UDim.new(0, math.floor(self.Theme.CornerRadius * entry.mult + 0.5))
+			table.insert(aliveCorners, entry)
+		end
+	end
+	self._corners = aliveCorners
+
+	self:_updateScale()
+	for _, listener in ipairs(self._listeners) do
+		listener()
+	end
+	if self.Input then
+		self:_refresh()
+	end
+end
+
+----------------------------------------------------------------------
+-- Screen fitting (mobile friendly)
+----------------------------------------------------------------------
+
+function AdminMenu:_screenSize()
+	local camera = workspace.CurrentCamera
+	if camera and camera.ViewportSize.X > 0 then
+		return camera.ViewportSize
+	end
+	return self.Gui.AbsoluteSize
+end
+
+-- Scale = the user's choice, but never larger than what fits the screen
+function AdminMenu:_updateScale()
+	local screen = self:_screenSize()
+	local fit = 1
+	if screen.X > 0 and screen.Y > 0 then
+		fit = math.min((screen.X - 16) / BASE_W, (screen.Y - 16) / BASE_H)
+	end
+	fit = math.max(fit, 0.45)
+	self._effScale = math.min(self.Settings.Scale, fit)
+	self._uiScale.Scale = self._effScale
+
+	if self.Gui.Enabled then
+		task.defer(function()
+			self:_clamp()
+		end)
+	end
+end
+
+-- keeps the whole window inside the screen
+function AdminMenu:_clamp()
+	if not self.Gui.Enabled then
+		return
+	end
+	local screen = self:_screenSize()
+	local pos, size = self.Main.AbsolutePosition, self.Main.AbsoluteSize
+	if screen.X <= 0 or size.X <= 0 then
+		return
+	end
+
+	local margin = 8
+	local function shift(p, s, limit)
+		if s > limit - margin * 2 then
+			return (limit - s) / 2 - p -- bigger than the screen: center it
+		elseif p < margin then
+			return margin - p
+		elseif p + s > limit - margin then
+			return (limit - margin) - (p + s)
+		end
+		return 0
+	end
+
+	local dx = shift(pos.X, size.X, screen.X)
+	local dy = shift(pos.Y, size.Y, screen.Y)
+	if dx ~= 0 or dy ~= 0 then
+		local p = self.Root.Position
+		self.Root.Position = UDim2.new(p.X.Scale, p.X.Offset + dx, p.Y.Scale, p.Y.Offset + dy)
+	end
+end
+
+function AdminMenu:ResetPosition()
+	self.Root.Position = UDim2.fromScale(0.5, 0.5)
+	self:_queueSave()
+end
+
+----------------------------------------------------------------------
+-- Argument types
+----------------------------------------------------------------------
+
+--[[
+	menu:RegisterArgType("team", {
+		Suggest = function(partial, argDef) return {"Red", "Blue"} end, -- strings or {Value=, Detail=}
+		Parse = function(raw, argDef) return value_or_nil, "error message" end,
+		Hint = "Type a team name", -- shown when there are no suggestions
+	})
+]]
+function AdminMenu:RegisterArgType(name, definition)
+	self._argTypes[name] = definition
+end
+
+function AdminMenu:_registerBuiltinTypes()
+	self:RegisterArgType("player", {
+		Suggest = function()
+			local list = {
+				{ Value = "me", Detail = "yourself" },
+				{ Value = "all", Detail = "everyone" },
+				{ Value = "others", Detail = "everyone but you" },
+			}
+			for _, p in ipairs(Players:GetPlayers()) do
+				table.insert(list, {
+					Value = p.Name,
+					Detail = p.DisplayName ~= p.Name and p.DisplayName or nil,
+				})
+			end
+			return list
+		end,
+		Parse = function(raw)
+			local result = resolvePlayers(raw)
+			if #result == 0 then
+				return nil, "no matching players"
+			end
+			return result
+		end,
+	})
+
+	self:RegisterArgType("number", {
+		Hint = "Type a number.",
+		Parse = function(raw)
+			local n = tonumber(raw)
+			if not n then
+				return nil, "expected a number"
+			end
+			return n
+		end,
+	})
+
+	self:RegisterArgType("string", {
+		Hint = "Type some text.",
+		Parse = function(raw)
+			return raw
+		end,
+	})
+
+	self:RegisterArgType("boolean", {
+		Suggest = function()
+			return { "true", "false" }
+		end,
+		Parse = function(raw)
+			local v = raw:lower()
+			if v == "true" or v == "yes" or v == "on" or v == "1" then
+				return true
+			elseif v == "false" or v == "no" or v == "off" or v == "0" then
+				return false
+			end
+			return nil, "expected true or false"
+		end,
+	})
+
+	self:RegisterArgType("enum", {
+		Suggest = function(_, def)
+			return def.Options or {}
+		end,
+		Parse = function(raw, def)
+			for _, option in ipairs(def.Options or {}) do
+				if option:lower() == raw:lower() then
+					return option
+				end
+			end
+			return nil, "expected one of: " .. table.concat(def.Options or {}, ", ")
+		end,
+	})
+end
+
+----------------------------------------------------------------------
+-- Commands
+----------------------------------------------------------------------
+
+--[[
+	menu:AddCommand({
+		Name = "goto",
+		Aliases = { "tpto" },
+		Description = "Teleport to a player",
+		Args = {
+			{ Name = "player", Type = "player" },
+			{ Name = "note", Type = "string", Optional = true, Rest = true },
+		},
+		Callback = function(args, menu, job)
+			-- args.player (table of Players), args.note, or args[1], args[2]
+			return "Done!" -- optional string, printed to the output log
+		end,
+		Loop = { Interval = 1 }, -- optional: run repeatedly (shows up in the Active tab)
+		OnStop = function(args, menu, job) end, -- optional: called when a loop is paused/stopped
+	})
+]]
+function AdminMenu:AddCommand(def)
+	assert(type(def.Name) == "string", "Command needs a Name")
+
+	local loop = nil
+	if def.Loop then
+		loop = { Interval = (type(def.Loop) == "table" and def.Loop.Interval) or 1 }
+	end
+
+	local cmd = {
+		Name = def.Name,
+		Aliases = def.Aliases or {},
+		Description = def.Description or "",
+		Args = def.Args or {},
+		Callback = def.Callback,
+		OnStop = def.OnStop,
+		Loop = loop,
+	}
+
+	table.insert(self._commands, cmd)
+	table.sort(self._commands, function(a, b)
+		return a.Name:lower() < b.Name:lower()
+	end)
+
+	self._lookup[cmd.Name:lower()] = cmd
+	for _, alias in ipairs(cmd.Aliases) do
+		self._lookup[alias:lower()] = cmd
+	end
+
+	self:_refresh()
+	return cmd
+end
+
+function AdminMenu:RemoveCommand(name)
+	local cmd = self._lookup[name:lower()]
+	if not cmd then
+		return
+	end
+	self._lookup[cmd.Name:lower()] = nil
+	for _, alias in ipairs(cmd.Aliases) do
+		self._lookup[alias:lower()] = nil
+	end
+	table.remove(self._commands, table.find(self._commands, cmd))
+	self:_refresh()
+end
+
+----------------------------------------------------------------------
+-- UI construction
+----------------------------------------------------------------------
+
+function AdminMenu:_build(config)
+	local touch = self._touch
+
+	local gui = create("ScreenGui", {
+		Name = "AdminMenu",
+		ResetOnSpawn = false,
+		IgnoreGuiInset = true,
+		DisplayOrder = 100,
+		ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+		Enabled = false,
+	}, self._parent)
+	self.Gui = gui
+
+	-- Root has no size and is what gets dragged (position in real screen pixels).
+	-- Main is centered on it and scaled with UIScale.
+	local root = create("Frame", {
+		Name = "Root",
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromScale(0.5, 0.5),
+		Size = UDim2.fromOffset(0, 0),
+		BackgroundTransparency = 1,
+	}, gui)
+	self.Root = root
+
+	local main = self:_new("Frame", {
+		Name = "Main",
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromOffset(0, 0),
+		Size = UDim2.fromOffset(BASE_W, BASE_H),
+		BorderSizePixel = 0,
+	}, root, { BackgroundColor3 = "Background", BackgroundTransparency = "Transparency" }, 1)
+	self.Main = main
+	self._uiScale = create("UIScale", {}, main)
+
+	-- Title bar (drag handle)
+	local titleBar = self:_new("Frame", {
+		Size = UDim2.new(1, 0, 0, 34),
+		BorderSizePixel = 0,
+	}, main, { BackgroundColor3 = "Panel" }, 1)
+	self:_new("Frame", { -- squares off the bottom corners of the title bar
+		Position = UDim2.new(0, 0, 1, -16),
+		Size = UDim2.new(1, 0, 0, 16),
+		BorderSizePixel = 0,
+	}, titleBar, { BackgroundColor3 = "Panel" })
+
+	self:_new("TextLabel", {
+		Size = UDim2.new(1, -140, 1, 0),
+		Position = UDim2.fromOffset(12, 0),
+		BackgroundTransparency = 1,
+		Text = self._title,
+		TextSize = 15,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+	}, titleBar, { TextColor3 = "Text", Font = "FontBold" })
+
+	local closeSize = touch and 30 or 24
+	local close = self:_new("TextButton", {
+		AnchorPoint = Vector2.new(1, 0.5),
+		Position = UDim2.new(1, -6, 0.5, 0),
+		Size = UDim2.fromOffset(closeSize, closeSize),
+		Text = "X",
+		TextSize = 12,
+	}, titleBar, { BackgroundColor3 = "Element", TextColor3 = "Text", Font = "FontBold" }, 0.6)
+	close.Activated:Connect(function()
+		self:Close()
+	end)
+
+	local styleButton = self:_new("TextButton", {
+		AnchorPoint = Vector2.new(1, 0.5),
+		Position = UDim2.new(1, -(12 + closeSize), 0.5, 0),
+		Size = UDim2.fromOffset(touch and 62 or 52, closeSize),
+		Text = "Style",
+		TextSize = 12,
+	}, titleBar, { BackgroundColor3 = "Element", TextColor3 = "Text", Font = "FontBold" }, 0.6)
+
+	self:_makeDraggable(titleBar, root)
+
+	----------------------------------------------------------------
+	-- Left panel: tabs, search / arg header / active header, lists
+	----------------------------------------------------------------
+	local left = self:_new("Frame", {
+		Position = UDim2.fromOffset(8, 42),
+		Size = UDim2.new(0, 220, 1, -50),
+		BackgroundTransparency = 1,
+	}, main)
+	self.LeftPanel = left
+
+	self.TabCommands = self:_new("TextButton", {
+		Position = UDim2.fromOffset(0, 0),
+		Size = UDim2.new(0.5, -2, 0, 28),
+		Text = "Commands",
+		TextSize = 13,
+		AutoButtonColor = false,
+	}, left, { Font = "FontBold" }, 0.6)
+
+	self.TabActive = self:_new("TextButton", {
+		Position = UDim2.new(0.5, 2, 0, 0),
+		Size = UDim2.new(0.5, -2, 0, 28),
+		Text = "Active",
+		TextSize = 13,
+		AutoButtonColor = false,
+	}, left, { Font = "FontBold" }, 0.6)
+
+	self.TabCommands.Activated:Connect(function()
+		self._tab = "commands"
+		self:_refresh()
+	end)
+	self.TabActive.Activated:Connect(function()
+		self._tab = "active"
+		self:_refresh()
+	end)
+
+	-- search box (command mode)
+	local search = self:_new("TextBox", {
+		Position = UDim2.fromOffset(0, 34),
+		Size = UDim2.new(1, 0, 0, 28),
+		PlaceholderText = "Search commands...",
+		Text = "",
+		TextSize = 13,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		ClearTextOnFocus = false,
+	}, left, {
+		BackgroundColor3 = "Element",
+		TextColor3 = "Text",
+		PlaceholderColor3 = "SubText",
+		Font = "Font",
+	}, 0.6)
+	pad(search, 8, 0, 8, 0)
+	self.Search = search
+	search:GetPropertyChangedSignal("Text"):Connect(function()
+		self:_refresh()
+	end)
+
+	-- argument header (argument mode)
+	local argHeader = self:_new("Frame", {
+		Position = UDim2.fromOffset(0, 34),
+		Size = UDim2.new(1, 0, 0, 28),
+		BackgroundTransparency = 1,
+		Visible = false,
+	}, left)
+	local back = self:_new("TextButton", {
+		Size = UDim2.fromOffset(52, 28),
+		Text = "Back",
+		TextSize = 12,
+	}, argHeader, { BackgroundColor3 = "Element", TextColor3 = "Text", Font = "FontBold" }, 0.6)
+	back.Activated:Connect(function()
+		self:_setText("")
+	end)
+	self.ArgTitle = self:_new("TextLabel", {
+		Position = UDim2.fromOffset(60, 0),
+		Size = UDim2.new(1, -60, 1, 0),
+		BackgroundTransparency = 1,
+		Text = "",
+		TextSize = 13,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+	}, argHeader, { TextColor3 = "Text", Font = "FontBold" })
+	self.ArgHeader = argHeader
+
+	-- active header (active tab)
+	local activeHeader = self:_new("Frame", {
+		Position = UDim2.fromOffset(0, 34),
+		Size = UDim2.new(1, 0, 0, 28),
+		BackgroundTransparency = 1,
+		Visible = false,
+	}, left)
+	self:_new("TextLabel", {
+		Size = UDim2.new(1, -76, 1, 0),
+		BackgroundTransparency = 1,
+		Text = "Running loops",
+		TextSize = 13,
+		TextXAlignment = Enum.TextXAlignment.Left,
+	}, activeHeader, { TextColor3 = "Text", Font = "FontBold" })
+	local stopAll = self:_new("TextButton", {
+		AnchorPoint = Vector2.new(1, 0),
+		Position = UDim2.fromScale(1, 0),
+		Size = UDim2.fromOffset(70, 28),
+		Text = "Stop all",
+		TextSize = 12,
+	}, activeHeader, { BackgroundColor3 = "Error", TextColor3 = "OnAccent", Font = "FontBold" }, 0.6)
+	stopAll.Activated:Connect(function()
+		self:StopAll()
+	end)
+	self.ActiveHeader = activeHeader
+
+	local function makeList()
+		local list = self:_new("ScrollingFrame", {
+			Position = UDim2.fromOffset(0, 68),
+			Size = UDim2.new(1, 0, 1, -68),
+			BorderSizePixel = 0,
+			ScrollBarThickness = touch and 6 or 4,
+			CanvasSize = UDim2.new(),
+			AutomaticCanvasSize = Enum.AutomaticSize.Y,
+			Visible = false,
+		}, left, {
+			BackgroundColor3 = "Panel",
+			BackgroundTransparency = "Transparency",
+			ScrollBarImageColor3 = "SubText",
+		}, 0.8)
+		pad(list, 6, 6, 0, 6)
+		create("UIListLayout", {
+			Padding = UDim.new(0, 4),
+			SortOrder = Enum.SortOrder.LayoutOrder,
+		}, list)
+		return list
+	end
+	self.CommandList = makeList()
+	self.ArgList = makeList()
+	self.ActiveList = makeList()
+
+	----------------------------------------------------------------
+	-- Right panel: hint, input, output log
+	----------------------------------------------------------------
+	local right = self:_new("Frame", {
+		Position = UDim2.fromOffset(236, 42),
+		Size = UDim2.new(1, -244, 1, -50),
+		BackgroundTransparency = 1,
+	}, main)
+	self.RightPanel = right
+
+	self.Hint = self:_new("TextLabel", {
+		Size = UDim2.new(1, 0, 0, 36),
+		BackgroundTransparency = 1,
+		RichText = true,
+		TextWrapped = true,
+		Text = "",
+		TextSize = 13,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextYAlignment = Enum.TextYAlignment.Top,
+	}, right, { TextColor3 = "SubText", Font = "Font" })
+
+	local input = self:_new("TextBox", {
+		Position = UDim2.fromOffset(0, 40),
+		Size = UDim2.new(1, -80, 0, 32),
+		PlaceholderText = "Type a command...",
+		Text = "",
+		TextSize = 14,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		ClearTextOnFocus = false,
+	}, right, {
+		BackgroundColor3 = "Element",
+		TextColor3 = "Text",
+		PlaceholderColor3 = "SubText",
+		Font = "Font",
+	}, 0.6)
+	pad(input, 10, 0, 10, 0)
+	self.Input = input
+
+	local run = self:_new("TextButton", {
+		Position = UDim2.new(1, -72, 0, 40),
+		Size = UDim2.fromOffset(72, 32),
+		Text = "Run",
+		TextSize = 14,
+	}, right, { BackgroundColor3 = "Accent", TextColor3 = "OnAccent", Font = "FontBold" }, 0.6)
+
+	self:_new("TextLabel", {
+		Position = UDim2.fromOffset(0, 80),
+		Size = UDim2.new(1, 0, 0, 16),
+		BackgroundTransparency = 1,
+		Text = touch and "OUTPUT" or "OUTPUT   (Tab = accept first suggestion)",
+		TextSize = 11,
+		TextXAlignment = Enum.TextXAlignment.Left,
+	}, right, { TextColor3 = "SubText", Font = "FontBold" })
+
+	local log = self:_new("ScrollingFrame", {
+		Position = UDim2.fromOffset(0, 98),
+		Size = UDim2.new(1, 0, 1, -98),
+		BorderSizePixel = 0,
+		ScrollBarThickness = touch and 6 or 4,
+		CanvasSize = UDim2.new(),
+		AutomaticCanvasSize = Enum.AutomaticSize.Y,
+	}, right, {
+		BackgroundColor3 = "Panel",
+		BackgroundTransparency = "Transparency",
+		ScrollBarImageColor3 = "SubText",
+	}, 0.8)
+	pad(log, 8, 6, 8, 6)
+	create("UIListLayout", {
+		Padding = UDim.new(0, 2),
+		SortOrder = Enum.SortOrder.LayoutOrder,
+	}, log)
+	self.LogFrame = log
+
+	input:GetPropertyChangedSignal("Text"):Connect(function()
+		if input.Text:find("\t") then
+			input.Text = input.Text:gsub("\t", "")
+			return
+		end
+		self:_refresh()
+	end)
+
+	input.FocusLost:Connect(function(enterPressed)
+		if enterPressed then
+			local text = input.Text
+			input.Text = ""
+			self:Run(text)
+			if not self._touch then -- on touch this would just re-open the keyboard
+				task.defer(function()
+					if self.Gui.Enabled and not self.SettingsFrame.Visible then
+						input:CaptureFocus()
+					end
+				end)
+			end
+		end
+	end)
+
+	run.Activated:Connect(function()
+		local text = input.Text
+		input.Text = ""
+		self:Run(text)
+	end)
+
+	-- settings overlay is built last so it renders on top
+	self:_buildSettings(main)
+	styleButton.Activated:Connect(function()
+		self:_setSettings(not self.SettingsFrame.Visible)
+	end)
+
+	-- floating toggle button (touch devices) in its own always-enabled ScreenGui
+	local toggleGui = create("ScreenGui", {
+		Name = "AdminMenuToggle",
+		ResetOnSpawn = false,
+		IgnoreGuiInset = true,
+		DisplayOrder = 99,
+		ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+	}, self._parent)
+	self.ToggleGui = toggleGui
+	self.ToggleButton = self:_new("TextButton", {
+		Name = "Toggle",
+		AnchorPoint = Vector2.new(0, 0.5),
+		Position = config.TogglePosition or UDim2.new(0, 12, 0.5, 0),
+		Size = UDim2.fromOffset(58, 42),
+		Text = "Admin",
+		TextSize = 13,
+		Visible = false,
+	}, toggleGui, { BackgroundColor3 = "Accent", TextColor3 = "OnAccent", Font = "FontBold" }, 0.8)
+	self.ToggleButton.Activated:Connect(function()
+		self:Open()
+	end)
+	self:_updateToggle()
+end
+
+function AdminMenu:_updateToggle()
+	if self.ToggleButton then
+		self.ToggleButton.Visible = self._showToggle and not self.Gui.Enabled
+	end
+end
+
+function AdminMenu:_makeDraggable(handle, target)
+	local dragging, dragStart, startPos = false, nil, nil
+
+	table.insert(
+		self._conns,
+		handle.InputBegan:Connect(function(input)
+			if
+				input.UserInputType == Enum.UserInputType.MouseButton1
+				or input.UserInputType == Enum.UserInputType.Touch
+			then
+				dragging = true
+				dragStart = input.Position
+				startPos = target.Position
+			end
+		end)
+	)
+
+	table.insert(
+		self._conns,
+		UserInputService.InputChanged:Connect(function(input)
+			if
+				dragging
+				and (
+					input.UserInputType == Enum.UserInputType.MouseMovement
+					or input.UserInputType == Enum.UserInputType.Touch
+				)
+			then
+				local delta = input.Position - dragStart
+				target.Position = UDim2.new(
+					startPos.X.Scale,
+					startPos.X.Offset + delta.X,
+					startPos.Y.Scale,
+					startPos.Y.Offset + delta.Y
+				)
+			end
+		end)
+	)
+
+	table.insert(
+		self._conns,
+		UserInputService.InputEnded:Connect(function(input)
+			if
+				dragging
+				and (
+					input.UserInputType == Enum.UserInputType.MouseButton1
+					or input.UserInputType == Enum.UserInputType.Touch
+				)
+			then
+				dragging = false
+				self:_clamp()
+				self:_queueSave()
+			end
+		end)
+	)
+end
+
+----------------------------------------------------------------------
+-- Settings panel
+----------------------------------------------------------------------
+
+-- Opening settings hides the normal panels so nothing can show through the overlay
+function AdminMenu:_setSettings(open)
+	if open then
+		self.Input:ReleaseFocus()
+	end
+	self.SettingsFrame.Visible = open
+	self.LeftPanel.Visible = not open
+	self.RightPanel.Visible = not open
+end
+
+function AdminMenu:_settingsRow(parent, label, order)
+	local row = self:_new("Frame", {
+		LayoutOrder = order,
+		Size = UDim2.new(1, 0, 0, self._touch and 38 or 32),
+		BackgroundTransparency = 1,
+	}, parent)
+	self:_new("TextLabel", {
+		Size = UDim2.new(0.4, 0, 1, 0),
+		BackgroundTransparency = 1,
+		Text = label,
+		TextSize = 13,
+		TextXAlignment = Enum.TextXAlignment.Left,
+	}, row, { TextColor3 = "Text", Font = "Font" })
+	return row
+end
+
+function AdminMenu:_stepper(parent, label, order, getText, onStep)
+	local btnW = self._touch and 36 or 28
+	local btnH = self._touch and 32 or 26
+	local holderW = 230
+
+	local row = self:_settingsRow(parent, label, order)
+	local holder = self:_new("Frame", {
+		AnchorPoint = Vector2.new(1, 0.5),
+		Position = UDim2.new(1, 0, 0.5, 0),
+		Size = UDim2.fromOffset(holderW, btnH),
+		BackgroundTransparency = 1,
+	}, row)
+
+	local function stepButton(text, x, dir)
+		local b = self:_new("TextButton", {
+			Position = UDim2.fromOffset(x, 0),
+			Size = UDim2.fromOffset(btnW, btnH),
+			Text = text,
+			TextSize = 15,
+		}, holder, { BackgroundColor3 = "Element", TextColor3 = "Text", Font = "FontBold" }, 0.6)
+		b.Activated:Connect(function()
+			onStep(dir)
+		end)
+	end
+	stepButton("-", 0, -1)
+	stepButton("+", holderW - btnW, 1)
+
+	local value = self:_new("TextLabel", {
+		Position = UDim2.fromOffset(btnW + 4, 0),
+		Size = UDim2.fromOffset(holderW - (btnW + 4) * 2, btnH),
+		BackgroundTransparency = 1,
+		Text = "",
+		TextSize = 13,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+	}, holder, { TextColor3 = "Text", Font = "Font" })
+
+	table.insert(self._listeners, function()
+		value.Text = getText()
+	end)
+end
+
+function AdminMenu:_buildSettings(main)
+	local touch = self._touch
+
+	local frame = self:_new("ScrollingFrame", {
+		Position = UDim2.fromOffset(8, 42),
+		Size = UDim2.new(1, -16, 1, -50),
+		BorderSizePixel = 0,
+		Visible = false,
+		Active = true,
+		ZIndex = 10,
+		ScrollBarThickness = touch and 6 or 4,
+		CanvasSize = UDim2.new(),
+		AutomaticCanvasSize = Enum.AutomaticSize.Y,
+	}, main, {
+		BackgroundColor3 = "Panel",
+		BackgroundTransparency = "Transparency",
+		ScrollBarImageColor3 = "SubText",
+	}, 0.8)
+	pad(frame, 16, 12, 16, 12)
+	create("UIListLayout", {
+		Padding = UDim.new(0, 6),
+		SortOrder = Enum.SortOrder.LayoutOrder,
+	}, frame)
+	self.SettingsFrame = frame
+
+	self:_new("TextLabel", {
+		LayoutOrder = 1,
+		Size = UDim2.new(1, 0, 0, 24),
+		BackgroundTransparency = 1,
+		Text = "Style settings",
+		TextSize = 15,
+		TextXAlignment = Enum.TextXAlignment.Left,
+	}, frame, { TextColor3 = "Text", Font = "FontBold" })
+
+	self:_stepper(frame, "Theme", 2, function()
+		return self.Settings.Preset
+	end, function(dir)
+		self:SetTheme({ Preset = cycle(PRESET_ORDER, self.Settings.Preset, dir) })
+	end)
+
+	-- accent swatches
+	local swatchSize = touch and 28 or 22
+	local accentRow = self:_settingsRow(frame, "Accent color", 3)
+	local swatches = self:_new("Frame", {
+		AnchorPoint = Vector2.new(1, 0.5),
+		Position = UDim2.new(1, 0, 0.5, 0),
+		Size = UDim2.fromOffset(#ACCENTS * (swatchSize + 4), swatchSize),
+		BackgroundTransparency = 1,
+	}, accentRow)
+	create("UIListLayout", {
+		FillDirection = Enum.FillDirection.Horizontal,
+		HorizontalAlignment = Enum.HorizontalAlignment.Right,
+		Padding = UDim.new(0, 4),
+		SortOrder = Enum.SortOrder.LayoutOrder,
+	}, swatches)
+	for i, color in ipairs(ACCENTS) do
+		local swatch = self:_new("TextButton", {
+			LayoutOrder = i,
+			Size = UDim2.fromOffset(swatchSize, swatchSize),
+			BackgroundColor3 = color,
+			Text = "",
+			AutoButtonColor = true,
+		}, swatches, nil, 0.6)
+		local stroke = self:_new("UIStroke", { Thickness = 0 }, swatch, { Color = "Text" })
+		swatch.Activated:Connect(function()
+			self:SetTheme({ Accent = color })
+		end)
+		table.insert(self._listeners, function()
+			stroke.Thickness = (self.Settings.Accent == color) and 2 or 0
+		end)
+	end
+
+	self:_stepper(frame, "Font", 4, function()
+		return self.Settings.Font
+	end, function(dir)
+		self:SetTheme({ Font = cycle(FONT_ORDER, self.Settings.Font, dir) })
+	end)
+
+	self:_stepper(frame, "Corner radius", 5, function()
+		return tostring(self.Settings.CornerRadius)
+	end, function(dir)
+		self:SetTheme({ CornerRadius = self.Settings.CornerRadius + dir * 2 })
+	end)
+
+	self:_stepper(frame, "Transparency", 6, function()
+		return string.format("%d%%", math.floor(self.Settings.Transparency * 100 + 0.5))
+	end, function(dir)
+		self:SetTheme({ Transparency = math.floor((self.Settings.Transparency + dir * 0.05) * 100 + 0.5) / 100 })
+	end)
+
+	self:_stepper(frame, "UI scale", 7, function()
+		local text = string.format("%d%%", math.floor(self.Settings.Scale * 100 + 0.5))
+		if self._effScale < self.Settings.Scale - 0.005 then
+			text ..= string.format(" (fits %d%%)", math.floor(self._effScale * 100))
+		end
+		return text
+	end, function(dir)
+		self:SetTheme({ Scale = math.floor((self.Settings.Scale + dir * 0.1) * 10 + 0.5) / 10 })
+	end)
+
+	local buttons = self:_new("Frame", {
+		LayoutOrder = 8,
+		Size = UDim2.new(1, 0, 0, touch and 38 or 32),
+		BackgroundTransparency = 1,
+	}, frame)
+	local reset = self:_new("TextButton", {
+		Size = UDim2.new(0.5, -3, 1, 0),
+		Text = "Reset to defaults",
+		TextSize = 13,
+	}, buttons, { BackgroundColor3 = "Element", TextColor3 = "Text", Font = "FontBold" }, 0.6)
+	reset.Activated:Connect(function()
+		self:SetTheme(DEFAULT_SETTINGS)
+		self:ResetPosition()
+	end)
+	local done = self:_new("TextButton", {
+		Position = UDim2.new(0.5, 3, 0, 0),
+		Size = UDim2.new(0.5, -3, 1, 0),
+		Text = "Done",
+		TextSize = 13,
+	}, buttons, { BackgroundColor3 = "Accent", TextColor3 = "OnAccent", Font = "FontBold" }, 0.6)
+	done.Activated:Connect(function()
+		self:_setSettings(false)
+	end)
+
+	local savingText = self._saveEnabled and ("Saved automatically to " .. (self._storage.Description or "storage"))
+		or "Saving is turned off."
+	self:_new("TextLabel", {
+		LayoutOrder = 9,
+		Size = UDim2.new(1, 0, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundTransparency = 1,
+		Text = savingText,
+		TextWrapped = true,
+		TextSize = 11,
+		TextXAlignment = Enum.TextXAlignment.Left,
+	}, frame, { TextColor3 = "SubText", Font = "Font" })
+end
+
+----------------------------------------------------------------------
+-- Input handling / auto fill / list rendering
+----------------------------------------------------------------------
+
+function AdminMenu:_setText(text)
+	-- on touch devices don't pop the keyboard up just because a list item was tapped
+	if not self._touch or self.Input:IsFocused() then
+		self.Input:CaptureFocus()
+	end
+	self.Input.Text = text
+	self.Input.CursorPosition = #text + 1
+end
+
+-- Replaces the word currently being typed with `value`
+function AdminMenu:_accept(value)
+	local text = self.Input.Text
+	local before = text:match("^(.*%s)%S*$") or ""
+	self:_setText(before .. value .. " ")
+end
+
+local function clearList(frame)
+	for _, child in ipairs(frame:GetChildren()) do
+		if child:IsA("GuiObject") then
+			child:Destroy()
+		end
+	end
+end
+
+function AdminMenu:_infoLabel(frame, text)
+	self:_tmp("TextLabel", {
+		Size = UDim2.new(1, -8, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundTransparency = 1,
+		Text = text,
+		TextWrapped = true,
+		TextSize = 13,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextYAlignment = Enum.TextYAlignment.Top,
+	}, frame, { TextColor3 = "SubText", Font = "Font" })
+end
+
+function AdminMenu:_renderList(frame, items, emptyText)
+	clearList(frame)
+	if #items == 0 then
+		self:_infoLabel(frame, emptyText or "")
+		return
+	end
+
+	local extra = self._touch and 8 or 0
+	for i, item in ipairs(items) do
+		local hasDetail = item.Detail ~= nil and item.Detail ~= ""
+		local b = self:_tmp("TextButton", {
+			LayoutOrder = i,
+			Size = UDim2.new(1, -6, 0, (hasDetail and 40 or 28) + extra),
+			Text = item.Value,
+			TextSize = 13,
+			TextXAlignment = Enum.TextXAlignment.Left,
+			TextYAlignment = hasDetail and Enum.TextYAlignment.Top or Enum.TextYAlignment.Center,
+			AutoButtonColor = true,
+		}, frame, {
+			BackgroundColor3 = i == 1 and "ElementHover" or "Element",
+			TextColor3 = "Text",
+			Font = "Font",
+		}, 0.6)
+		pad(b, 10, hasDetail and (5 + extra / 2) or 0, 8, 0)
+
+		if hasDetail then
+			self:_tmp("TextLabel", {
+				Position = UDim2.new(0, 0, 1, -17 - extra / 2),
+				Size = UDim2.new(1, 0, 0, 13),
+				BackgroundTransparency = 1,
+				Text = item.Detail,
+				TextSize = 10,
+				TextXAlignment = Enum.TextXAlignment.Left,
+				TextTruncate = Enum.TextTruncate.AtEnd,
+			}, b, { TextColor3 = "SubText", Font = "Font" })
+		end
+
+		b.Activated:Connect(function()
+			self:_accept(item.Value)
+		end)
+	end
+end
+
+function AdminMenu:_refresh()
+	local T = self.Theme
+	local tokens = tokenize(self.Input.Text)
+	local partial = tokens[#tokens]
+	local argIndex = #tokens - 1
+	local cmd = argIndex >= 1 and self._lookup[tokens[1]:lower()] or nil
+
+	-- tabs
+	local onActive = self._tab == "active"
+	self.TabCommands.BackgroundColor3 = onActive and T.Element or T.Accent
+	self.TabCommands.TextColor3 = onActive and T.Text or T.OnAccent
+	self.TabActive.BackgroundColor3 = onActive and T.Accent or T.Element
+	self.TabActive.TextColor3 = onActive and T.OnAccent or T.Text
+	self.TabActive.Text = #self._jobs > 0 and ("Active (" .. #self._jobs .. ")") or "Active"
+
+	-- which left-panel view is shown
+	local argMode = (not onActive) and cmd ~= nil
+	local commandMode = (not onActive) and not argMode
+	self.Search.Visible = commandMode
+	self.CommandList.Visible = commandMode
+	self.ArgHeader.Visible = argMode
+	self.ArgList.Visible = argMode
+	self.ActiveHeader.Visible = onActive
+	self.ActiveList.Visible = onActive
+
+	-- build the item list for the current word
+	local items, emptyText = {}, nil
+	if argIndex == 0 then
+		local q = self.Search.Text:lower()
+		for _, c in ipairs(self._commands) do
+			if q == "" or c.Name:lower():find(q, 1, true) or c.Description:lower():find(q, 1, true) then
+				local detail = c.Description
+				if c.Loop then
+					detail = (detail ~= "" and (detail .. " ") or "") .. "(loop)"
+				end
+				table.insert(items, { Value = c.Name, Detail = detail })
+			end
+		end
+		items = filterItems(items, partial)
+		emptyText = "No commands match."
+	elseif cmd then
+		local def = getArgDef(cmd, argIndex)
+		if def then
+			local argType = self._argTypes[def.Type or "string"]
+			local all = {}
+			if argType and argType.Suggest then
+				for _, entry in ipairs(argType.Suggest(partial, def)) do
+					if type(entry) == "string" then
+						table.insert(all, { Value = entry })
+					else
+						table.insert(all, entry)
+					end
+				end
+			end
+			items = filterItems(all, partial)
+			if #all == 0 then
+				emptyText = def.Hint or (argType and argType.Hint) or ("Type a value for " .. def.Name .. ".")
+			else
+				emptyText = 'No matches for "' .. partial .. '".'
+			end
+			self.ArgTitle.Text = ("%d/%d  %s%s"):format(
+				math.min(argIndex, #cmd.Args),
+				#cmd.Args,
+				def.Name,
+				def.Optional and " (optional)" or ""
+			)
+		else
+			emptyText = "All arguments are filled in.\nPress Enter or Run to execute."
+			self.ArgTitle.Text = "Ready to run"
+		end
+	end
+	self._suggestions = items
+
+	if argMode then
+		self:_renderList(self.ArgList, items, emptyText)
+	elseif commandMode then
+		self:_renderList(self.CommandList, items, emptyText)
+	else
+		self:_renderActive()
+	end
+
+	-- usage hint
+	if cmd then
+		local lines = {}
+		if cmd.Description ~= "" then
+			table.insert(lines, escapeRich(cmd.Description))
+		end
+		if cmd.Loop then
+			table.insert(lines, ("Loops every %gs"):format(cmd.Loop.Interval))
+		end
+		local extra = #lines > 0 and ("\n" .. table.concat(lines, " - ")) or ""
+		self.Hint.Text = usageString(cmd, argIndex, T) .. extra
+	elseif argIndex >= 1 then
+		self.Hint.Text = string.format('<font color="%s">Unknown command</font>', colorHex(T.Error))
+	else
+		self.Hint.Text = "Pick a command on the left or start typing."
+	end
+end
+
+----------------------------------------------------------------------
+-- Running commands
+----------------------------------------------------------------------
+
+function AdminMenu:_plainUsage(cmd)
+	local parts = {}
+	for _, arg in ipairs(cmd.Args) do
+		table.insert(parts, arg.Optional and ("[" .. arg.Name .. "]") or ("<" .. arg.Name .. ">"))
+	end
+	return table.concat(parts, " ")
+end
+
+function AdminMenu:Run(text)
+	local tokens = {}
+	for token in text:gmatch("%S+") do
+		table.insert(tokens, token)
+	end
+	if #tokens == 0 then
+		return
+	end
+
+	local clean = table.concat(tokens, " ")
+	self:Log("> " .. clean, "SubText")
+
+	local cmd = self._lookup[tokens[1]:lower()]
+	if not cmd then
+		self:Log("Unknown command: " .. tokens[1], "Error")
+		return
+	end
+
+	local args = {}
+	for i, def in ipairs(cmd.Args) do
+		local raw
+		if def.Rest then
+			raw = table.concat(tokens, " ", i + 1)
+			if raw == "" then
+				raw = nil
+			end
+		else
+			raw = tokens[i + 1]
+		end
+
+		if raw == nil then
+			if not def.Optional then
+				self:Log("Missing argument <" .. def.Name .. ">", "Error")
+				self:Log("Usage: " .. cmd.Name .. " " .. self:_plainUsage(cmd), "SubText")
+				return
+			end
+		else
+			local argType = self._argTypes[def.Type or "string"]
+			local value, err = raw, nil
+			if argType and argType.Parse then
+				value, err = argType.Parse(raw, def)
+			end
+			if value == nil then
+				self:Log(("Invalid <%s>: %s"):format(def.Name, err or "bad value"), "Error")
+				return
+			end
+			args[i] = value
+			args[def.Name] = value
+		end
+	end
+
+	if not cmd.Callback then
+		self:Log("Command has no callback", "Error")
+		return
+	end
+
+	if cmd.Loop then
+		self:_startJob(cmd, args, clean)
+		return
+	end
+
+	local ok, result = pcall(cmd.Callback, args, self)
+	if not ok then
+		self:Log("Error: " .. tostring(result), "Error")
+	elseif result ~= nil then
+		self:Log(tostring(result), "Success")
+	else
+		self:Log("Done.", "Success")
+	end
+end
+
+----------------------------------------------------------------------
+-- Active (looping) commands
+----------------------------------------------------------------------
+
+function AdminMenu:_startJob(cmd, args, text)
+	self._jobId += 1
+	local job = {
+		Id = self._jobId,
+		Command = cmd,
+		Args = args,
+		Text = text,
+		Interval = cmd.Loop.Interval,
+		Running = true,
+		Alive = true,
+	}
+	table.insert(self._jobs, job)
+	self:Log(("Started loop: %s (every %gs)"):format(text, job.Interval), "Success")
+
+	task.spawn(function()
+		while job.Alive do
+			if job.Running then
+				local ok, result = pcall(cmd.Callback, args, self, job)
+				if not ok then
+					self:Log(("[%s] error: %s"):format(cmd.Name, tostring(result)), "Error")
+					self:StopJob(job)
+					break
+				elseif result == false then
+					self:StopJob(job)
+					break
+				end
+			end
+			task.wait(job.Interval)
+		end
+	end)
+
+	self:_refresh()
+	return job
+end
+
+function AdminMenu:_callOnStop(job)
+	if job.Command.OnStop then
+		local ok, err = pcall(job.Command.OnStop, job.Args, self, job)
+		if not ok then
+			self:Log(("[%s] OnStop error: %s"):format(job.Command.Name, tostring(err)), "Error")
+		end
+	end
+end
+
+function AdminMenu:ToggleJob(job)
+	if not job.Alive then
+		return
+	end
+	if job.Running then
+		job.Running = false
+		self:_callOnStop(job)
+		self:Log("Paused: " .. job.Text, "SubText")
+	else
+		job.Running = true
+		self:Log("Resumed: " .. job.Text, "SubText")
+	end
+	self:_refresh()
+end
+
+function AdminMenu:StopJob(job)
+	if not job.Alive then
+		return
+	end
+	local wasRunning = job.Running
+	job.Alive = false
+	job.Running = false
+	if wasRunning then
+		self:_callOnStop(job)
+	end
+	local index = table.find(self._jobs, job)
+	if index then
+		table.remove(self._jobs, index)
+	end
+	self:Log("Stopped: " .. job.Text, "SubText")
+	self:_refresh()
+end
+
+function AdminMenu:StopAll()
+	for _, job in ipairs(table.clone(self._jobs)) do
+		self:StopJob(job)
+	end
+end
+
+function AdminMenu:GetJobs()
+	return table.clone(self._jobs)
+end
+
+function AdminMenu:_renderActive()
+	local frame = self.ActiveList
+	clearList(frame)
+
+	if #self._jobs == 0 then
+		self:_infoLabel(
+			frame,
+			"No active loops.\nRun a command that was added with Loop = true and it will show up here."
+		)
+		return
+	end
+
+	local buttonH = self._touch and 30 or 22
+	for i, job in ipairs(self._jobs) do
+		local row = self:_tmp("Frame", {
+			LayoutOrder = i,
+			Size = UDim2.new(1, -6, 0, 44 + buttonH),
+			BorderSizePixel = 0,
+		}, frame, { BackgroundColor3 = "Element" }, 0.6)
+
+		self:_tmp("TextLabel", {
+			Position = UDim2.fromOffset(8, 5),
+			Size = UDim2.new(1, -16, 0, 16),
+			BackgroundTransparency = 1,
+			Text = job.Text,
+			TextSize = 13,
+			TextXAlignment = Enum.TextXAlignment.Left,
+			TextTruncate = Enum.TextTruncate.AtEnd,
+		}, row, { TextColor3 = "Text", Font = "FontBold" })
+
+		self:_tmp("TextLabel", {
+			Position = UDim2.fromOffset(8, 22),
+			Size = UDim2.new(1, -16, 0, 14),
+			BackgroundTransparency = 1,
+			Text = (job.Running and "Running" or "Paused") .. (" - every %gs"):format(job.Interval),
+			TextSize = 11,
+			TextXAlignment = Enum.TextXAlignment.Left,
+		}, row, { TextColor3 = job.Running and "Success" or "SubText", Font = "Font" })
+
+		local toggle = self:_tmp("TextButton", {
+			Position = UDim2.fromOffset(6, 40),
+			Size = UDim2.new(0.5, -9, 0, buttonH),
+			Text = job.Running and "Pause" or "Resume",
+			TextSize = 12,
+		}, row, {
+			BackgroundColor3 = job.Running and "ElementHover" or "Accent",
+			TextColor3 = job.Running and "Text" or "OnAccent",
+			Font = "FontBold",
+		}, 0.5)
+		toggle.Activated:Connect(function()
+			self:ToggleJob(job)
+		end)
+
+		local stop = self:_tmp("TextButton", {
+			Position = UDim2.new(0.5, 3, 0, 40),
+			Size = UDim2.new(0.5, -9, 0, buttonH),
+			Text = "Stop",
+			TextSize = 12,
+		}, row, { BackgroundColor3 = "Error", TextColor3 = "OnAccent", Font = "FontBold" }, 0.5)
+		stop.Activated:Connect(function()
+			self:StopJob(job)
+		end)
+	end
+end
+
+----------------------------------------------------------------------
+-- Output / visibility
+----------------------------------------------------------------------
+
+-- `role` is a theme key ("Text", "SubText", "Error", "Success", "Accent") or a Color3
+function AdminMenu:Log(text, role)
+	self._logCount += 1
+	role = role or "Text"
+
+	local props = {
+		LayoutOrder = self._logCount,
+		Size = UDim2.new(1, 0, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundTransparency = 1,
+		Text = text,
+		TextWrapped = true,
+		TextSize = 12,
+		TextXAlignment = Enum.TextXAlignment.Left,
+	}
+	local style = { Font = "Font" }
+	if typeof(role) == "Color3" then
+		props.TextColor3 = role
+	else
+		style.TextColor3 = role
+	end
+	self:_new("TextLabel", props, self.LogFrame, style)
+
+	-- keep the log from growing forever
+	local labels = {}
+	for _, child in ipairs(self.LogFrame:GetChildren()) do
+		if child:IsA("TextLabel") then
+			table.insert(labels, child)
+		end
+	end
+	if #labels > 100 then
+		table.sort(labels, function(a, b)
+			return a.LayoutOrder < b.LayoutOrder
+		end)
+		labels[1]:Destroy()
+	end
+
+	task.defer(function()
+		self.LogFrame.CanvasPosition = Vector2.new(0, self.LogFrame.AbsoluteCanvasSize.Y)
+	end)
+end
+
+function AdminMenu:Open()
+	self.Gui.Enabled = true
+	self:_updateToggle()
+	self:_updateScale()
+	self:_refresh()
+end
+
+function AdminMenu:Close()
+	self.Input:ReleaseFocus()
+	self.Gui.Enabled = false
+	self:_updateToggle()
+	self:_queueSave()
+end
+
+function AdminMenu:Toggle()
+	if self.Gui.Enabled then
+		self:Close()
+	else
+		self:Open()
+	end
+end
+
+function AdminMenu:Destroy()
+	self:StopAll()
+	self:Save()
+	for _, conn in ipairs(self._conns) do
+		conn:Disconnect()
+	end
+	self.ToggleGui:Destroy()
+	self.Gui:Destroy()
+end
+
+return AdminMenu
